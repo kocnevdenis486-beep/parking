@@ -66,7 +66,7 @@ const gateKey = (c, d) => c.h ? (d < 0 ? 'L' : 'R') + c.y : (d < 0 ? 'T' : 'B') 
 function probe(list, c, d) {
   for (let i = 1; ; i++) {
     const p = d > 0 ? (c.h ? c.x : c.y) + c.l - 1 + i : (c.h ? c.x : c.y) - i;
-    if (p < 0 || p >= N) return {free: i - 1, exit: gates.has(gateKey(c, d))};
+    if (p < 0 || p >= N) return {free: i - 1, exit: !!gates?.has(gateKey(c, d))};
     const hit = carAt(list, c.h ? p : c.x, c.h ? c.y : p);
     if (hit) return {free: i - 1, hit, exit: false};
   }
