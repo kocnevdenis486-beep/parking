@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Парковка</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+html,body{overflow:hidden;overscroll-behavior:none;touch-action:none;background:#2f5d50;color:#fff;font:600 16px system-ui,sans-serif}
+#app{height:var(--tg-viewport-stable-height,100dvh);display:flex;flex-direction:column;
+padding:calc(10px + var(--tg-safe-area-inset-top,env(safe-area-inset-top,0px)) + var(--tg-content-safe-area-inset-top,0px)) 12px calc(12px + var(--tg-safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))}
+header{display:flex;gap:8px;align-items:center}
+#info{flex:1}#title{font-size:22px;font-weight:800}#sub{opacity:.8;font-size:14px}
+button{border:0;border-radius:12px;padding:11px 14px;font:inherit;background:#f6f1df;color:#1f3d35;box-shadow:0 4px 0 #0004}
+button:active{transform:translateY(3px);box-shadow:0 1px 0 #0004}button:disabled{opacity:.45}
+main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+#hint{background:#ffcb3d;width:100%;max-width:420px;align-self:center}
+#modal{position:fixed;inset:0;background:#0009;display:none;align-items:center;justify-content:center}
+#card{background:#f6f1df;color:#1f3d35;border-radius:22px;padding:24px;width:min(300px,86vw);text-align:center;position:relative;z-index:2}
+#stars{font-size:46px;color:#f2a900;margin:8px}#next{background:#2f5d50;color:#fff;width:100%;margin-top:12px}
+#fx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="app">
+<header><div id="info"><div id="title"></div><div id="sub"></div></div>
+<button id="undo">Отменить</button><button id="restart">Рестарт</button></header>
+<main><canvas id="board"></canvas></main>
+<button id="hint">Подсказка</button>
+</div>
+<div id="modal"><canvas id="fx"></canvas><div id="card"><h2>Парковка свободна!</h2><div id="stars"></div><div id="result"></div><button id="next">Следующий уровень</button></div></div>
+<script>
+'use strict';
+const tg = window.Telegram?.WebApp;
+tg?.ready(); tg?.expand(); tg?.disableVerticalSwipes?.();
+const haptic = s => { try { tg?.HapticFeedback?.impactOccurred(s); } catch {} };
+const $ = id => document.getElementById(id);
+
+/* ---------- Звук ---------- */
+let ac;
+function tone(f1, f2, dur, type = 'sine', delay = 0, vol = .15) {
+  if (!ac) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f1, t);
+  o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(.001, t + dur);
+  o.connect(g).connect(ac.destination);
+  o.start(t); o.stop(t + dur);
+}
+function unlockAudio() {
+  const A = window.AudioContext || window.webkitAudioContext;
+  if (!ac && A) ac = new A();
+  ac?.resume();
+}
+
+/* ---------- Сетка и коллизии ---------- */
+const N = 6;
+const COLORS = ['#e4574c','#3f8fd2','#f2b134','#57b86b','#9b6bcc','#ef7fae','#35b6b0','#f08a3c','#e9e9e4','#5767c9'];
+const cells = c => Array.from({length: c.l}, (_, i) => c.h ? [c.x + i, c.y] : [c.x, c.y + i]);
+const carAt = (list, x, y) => list.find(c => !c.gone && cells(c).some(p => p[0] === x && p[1] === y));
+const gateKey = (c, d) => c.h ? (d < 0 ? 'L' : 'R') + c.y : (d < 0 ? 'T' : 'B') + c.x;
+
+function probe(list, c, d) {
+  for (let i = 1; ; i++) {
+    const p = d > 0 ? (c.h ? c.x : c.y) + c.l - 1 + i : (c.h ? c.x : c.y) - i;
+    if (p < 0 || p >= N) return {free: i - 1, exit: gates.has(gateKey(c, d))};
+    const hit = carAt(list, c.h ? p : c.x, c.h ? c.y : p);
+    if (hit) return {free: i - 1, hit, exit: false};
+  }
+}
+const movable = list => {
+  for (const c of list) if (!c.gone) for (const d of [-1, 1]) if (probe(list, c, d).exit) return {c, d};
+};
+
+/* ---------- Генератор: решаемость гарантирована ----------
+   Каждая новая машина имеет свободный путь к воротам мимо ранее поставленных,
+   поэтому выезд в обратном порядке всегда возможен. */
+function rng(seed) {
+  return () => {
+    seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t ^= t + Math.imul(t ^ t >>> 7, 61 | t);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function candidate(rand, count) {
+  const list = [], g = new Set();
+  for (let tries = 0; list.length < count && tries < 500; tries++) {
+    const h = rand() < .5, l = rand() < .25 ? 3 : 2;
+    const c = {h, l, x: Math.floor(rand() * (h ? N - l + 1 : N)), y: Math.floor(rand() * (h ? N : N - l + 1))};
+    if (cells(c).some(p => carAt(list, ...p))) continue;
+    const first = rand() < .5 ? -1 : 1;
+    const d = [first, -first].find(dir => !probe(list, c, dir).hit);
+    if (!d) continue;
+    g.add(gateKey(c, d));
+    c.f = rand() < .5 ? -1 : 1;
+    c.color = COLORS[list.length % COLORS.length];
+    list.push(c);
+  }
+  return {list, g};
+}
+// Сложность: число «волн» разбора и число изначально запертых машин
+function score({list, g}) {
+  gates = g;
+  const sim = list.map(c => ({...c}));
+  const open = () => sim.filter(c => !c.gone && [-1, 1].some(d => probe(sim, c, d).exit));
+  let wave = open(), waves = 0;
+  const blocked = sim.length - wave.length;
+  while (wave.length) { wave.forEach(c => c.gone = true); waves++; wave = open(); }
+  return list.length * 100 + waves * 10 + blocked;
+}
+function makeLevel(n) {
+  const base = n < 8;
+  const rand = rng(base ? 1000 + n * 97 : save.salt + n * 7919);
+  const count = base ? [3, 4, 5, 6, 7, 8, 9, 10][n] : 9 + Math.floor(rand() * 4);
+  let best, top = -1;
+  for (let i = 0; i < (base ? 30 + n * 20 : 150); i++) {
+    const cand = candidate(rand, count), s = score(cand);
+    if (s > top) { top = s; best = cand; }
+  }
+  return best;
+}
+
+/* ---------- Состояние ---------- */
+let save = {level: 0, stars: {}, salt: Math.random() * 1e9 | 0};
+try { Object.assign(save, JSON.parse(localStorage.getItem('parking'))); } catch {}
+const persist = () => { try { localStorage.setItem('parking', JSON.stringify(save)); } catch {} };
+let cars, gates, moves, history, parts = [], hint = null, won = false, confetti = [];
+
+function load() {
+  const lv = makeLevel(save.level);
+  cars = lv.list; gates = lv.g; moves = 0; history = []; parts = []; hint = null; won = false;
+  $('modal').style.display = 'none';
+  persist(); hud();
+}
+function hud() {
+  $('title').textContent = 'Уровень ' + (save.level + 1);
+  $('sub').textContent = `Ходы: ${moves}, машин: ${cars.filter(c => !c.gone).length}`;
+  $('undo').disabled = !history.length || won;
+}
+function swipe(c, d) {
+  if (c.gone || c.anim || won) return;
+  const r = probe(cars, c, d), now = performance.now();
+  moves++; hint = null;
+  if (r.exit) {
+    c.gone = true; history.push(c);
+    c.anim = {exit: true, t: now, d};
+    haptic('medium'); tone(160, 620, .45, 'sawtooth', 0, .08);
+  } else {
+    c.anim = {t: now, d, dist: r.free + .12, hit: r.hit};
+  }
+  hud();
+}
+
+/* ---------- Отрисовка ---------- */
+const cv = $('board'), ctx = cv.getContext('2d'), fx = $('fx'), fctx = fx.getContext('2d');
+let size = 0, S = 0, M = 0;
+function fit(canvas, context, w, h) {
+  const r = window.devicePixelRatio || 1;
+  canvas.width = w * r; canvas.height = h * r;
+  context.setTransform(r, 0, 0, r, 0, 0);
+}
+function resize() {
+  const box = document.querySelector('main');
+  size = Math.max(0, Math.min(box.clientWidth, box.clientHeight - 8, 520));
+  cv.style.width = cv.style.height = size + 'px';
+  M = size * .075; S = (size - 2 * M) / N;
+  fit(cv, ctx, size, size); fit(fx, fctx, innerWidth, innerHeight);
+}
+function rr(g, x, y, w, h, r, color) {
+  g.fillStyle = color; g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
+  g.fill();
+}
+function arrow(x, y, angle, color, s) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(angle);
+  ctx.fillStyle = color; ctx.beginPath();
+  ctx.moveTo(s, 0); ctx.lineTo(-s * .6, -s * .8); ctx.lineTo(-s * .6, s * .8);
+  ctx.fill(); ctx.restore();
+}
+function drawLot() {
+  rr(ctx, 0, 0, size, size, 18, '#d9d4c3');
+  rr(ctx, M - 4, M - 4, N * S + 8, N * S + 8, 8, '#4a4f57');
+  ctx.strokeStyle = '#ffffff30'; ctx.lineWidth = 2; ctx.beginPath();
+  for (let i = 1; i < N; i++) for (let j = 0; j < N; j++) {
+    const a = M + i * S, b = M + j * S;
+    ctx.moveTo(a, b + S * .15); ctx.lineTo(a, b + S * .85);
+    ctx.moveTo(b + S * .15, a); ctx.lineTo(b + S * .85, a);
+  }
+  ctx.stroke();
+  for (const k of gates) {
+    const side = k[0], p = M + (+k.slice(1)) * S + 3, far = size - M, w = S - 6;
+    if (side === 'L' || side === 'R') {
+      const x = side === 'L' ? 0 : far;
+      ctx.fillStyle = '#4a4f57'; ctx.fillRect(x, p, M, w);
+      arrow(x + M / 2, p + w / 2, side === 'L' ? Math.PI : 0, '#ffcb3d', M * .3);
+    } else {
+      const y = side === 'T' ? 0 : far;
+      ctx.fillStyle = '#4a4f57'; ctx.fillRect(p, y, w, M);
+      arrow(p + w / 2, y + M / 2, side === 'T' ? -Math.PI / 2 : Math.PI / 2, '#ffcb3d', M * .3);
+    }
+  }
+}
+function drawCar(c, off, wobble, braking) {
+  const len = c.l * S - 8, w = S - 10;
+  const x = M + (c.x + (c.h ? c.l / 2 : .5)) * S + (c.h ? off : 0);
+  const y = M + (c.y + (c.h ? .5 : c.l / 2)) * S + (c.h ? 0 : off);
+  ctx.save(); ctx.translate(x, y);
+  ctx.shadowColor = '#0007'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 5;
+  ctx.rotate((c.h ? 0 : Math.PI / 2) + (c.f < 0 ? Math.PI : 0) + wobble);
+  rr(ctx, -len / 2, -w / 2, len, w, w * .26, c.color);
+  ctx.shadowColor = 'transparent';
+  const front = len / 2;
+  rr(ctx, front - S * .68, -w * .39, S * .27, w * .78, 5, '#24384a');       // лобовое стекло
+  rr(ctx, -front + S * .2, -w * .37, S * .18, w * .74, 4, '#24384a');        // заднее стекло
+  rr(ctx, -front + S * .43, -w * .36, len - S * 1.16, w * .72, 6, '#ffffff38'); // крыша
+  if (c.l === 3) for (let i = 1; i < 4; i++)
+    rr(ctx, -front + S * .43 + i * (len - S * 1.16) / 4, -w * .3, 3, w * .6, 1, '#0002');
+  for (const s of [-1, 1]) {
+    rr(ctx, front - 6, s * w * .28 - 5, 5, 10, 2, '#fff6b0');
+    ctx.shadowColor = '#f22'; ctx.shadowBlur = braking ? 14 : 0;
+    rr(ctx, -front + 1, s * w * .28 - 5, 5, 10, 2, braking ? '#ff3b30' : '#8c1f1f');
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!size) return;
+  ctx.clearRect(0, 0, size, size);
+  drawLot();
+  let busy = false;
+  for (const c of cars) {
+    let off = 0, wob = 0;
+    const a = c.anim;
+    if (a) {
+      busy = true;
+      const t = (now - a.t) / 1000;
+      if (a.exit) {
+        off = a.d * t * t * 14 * S;
+        const back = a.d > 0 ? -c.l / 2 : c.l / 2;
+        parts.push({
+          x: M + (c.x + (c.h ? c.l / 2 + back : .5)) * S + (c.h ? off : 0),
+          y: M + (c.y + (c.h ? .5 : c.l / 2 + back)) * S + (c.h ? 0 : off),
+          vx: (Math.random() - .5) * .8, vy: (Math.random() - .5) * .8, life: 1
+        });
+        if (Math.abs(off) > size + c.l * S) c.anim = null;
+      } else {
+        const go = .1 + a.dist * .05;
+        if (t < go) off = a.d * a.dist * S * (t / go) ** 2;
+        else {
+          if (!a.done) {
+            a.done = true; haptic('light'); tone(140, 50, .18, 'square');
+            if (a.hit) a.hit.shake = now;
+          }
+          const k = Math.min(1, (t - go) / .3);
+          off = a.d * a.dist * S * (1 - k) * (1 - k);
+          if (k === 1) c.anim = null;
+        }
+      }
+    }
+    if (c.shake) {
+      const t = (now - c.shake) / 400;
+      if (t < 1) wob = Math.sin(t * 22) * .08 * (1 - t); else c.shake = 0;
+    }
+    if (!c.gone || c.anim) drawCar(c, off, wob, !!c.anim);
+  }
+  parts = parts.filter(p => (p.life -= .03) > 0);
+  for (const p of parts) {
+    p.x += p.vx; p.y += p.vy;
+    ctx.fillStyle = `rgba(225,220,205,${p.life * .5})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3 + (1 - p.life) * 7, 0, 7); ctx.fill();
+  }
+  if (hint) {
+    const {c, d} = hint, w = (c.h ? c.l : 1) * S, h = (c.h ? 1 : c.l) * S;
+    const x = M + c.x * S, y = M + c.y * S, pulse = Math.sin(now / 150) * 4;
+    ctx.strokeStyle = '#ffcb3d'; ctx.lineWidth = 4; ctx.strokeRect(x + 2, y + 2, w - 4, h - 4);
+    arrow(x + w / 2 + (c.h ? d * pulse : 0), y + h / 2 + (c.h ? 0 : d * pulse),
+      c.h ? (d > 0 ? 0 : Math.PI) : d * Math.PI / 2, '#fff', S * .3);
+  }
+  if (!won && !busy && cars.every(c => c.gone)) win();
+  if (won) drawConfetti();
+}
+
+/* ---------- Победа ---------- */
+function win() {
+  won = true; hint = null;
+  const extra = moves - cars.length, stars = extra <= 0 ? 3 : extra <= 2 ? 2 : 1;
+  save.stars[save.level] = Math.max(stars, save.stars[save.level] || 0);
+  persist(); hud();
+  $('stars').textContent = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+  $('result').textContent = `Ходов: ${moves}. Идеально: ${cars.length}.`;
+  $('modal').style.display = 'flex';
+  confetti = Array.from({length: 120}, (_, i) => ({
+    x: Math.random() * innerWidth, y: -Math.random() * innerHeight,
+    v: 2 + Math.random() * 3, color: COLORS[i % COLORS.length]
+  }));
+  [523, 659, 784, 1047].forEach((f, i) => tone(f, f, .22, 'triangle', i * .11));
+}
+function drawConfetti() {
+  fctx.clearRect(0, 0, innerWidth, innerHeight);
+  for (const p of confetti) {
+    p.y += p.v; p.x += Math.sin(p.y / 30);
+    if (p.y > innerHeight) p.y = -10;
+    fctx.fillStyle = p.color;
+    fctx.fillRect(p.x, p.y, 8, 4 + 6 * Math.abs(Math.sin(p.y / 15)));
+  }
+}
+
+/* ---------- Управление (Pointer Events: touch и мышь) ---------- */
+let drag = null;
+cv.addEventListener('pointerdown', e => {
+  unlockAudio();
+  const r = cv.getBoundingClientRect();
+  const c = carAt(cars, Math.floor((e.clientX - r.left - M) / S), Math.floor((e.clientY - r.top - M) / S));
+  if (c) { drag = {c, x: e.clientX, y: e.clientY}; cv.setPointerCapture(e.pointerId); }
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const delta = drag.c.h ? e.clientX - drag.x : e.clientY - drag.y;
+  if (Math.abs(delta) > 14) { swipe(drag.c, Math.sign(delta)); drag = null; }
+});
+cv.addEventListener('pointerup', () => drag = null);
+cv.addEventListener('pointercancel', () => drag = null);
+document.addEventListener('touchmove', e => e.preventDefault(), {passive: false});
+
+$('undo').onclick = () => {
+  const c = history.pop();
+  if (!c) return;
+  c.gone = false; c.anim = null; moves--; hint = null; hud();
+};
+$('restart').onclick = load;
+$('hint').onclick = () => { hint = movable(cars) || null; };
+$('next').onclick = () => { save.level++; load(); };
+
+new ResizeObserver(resize).observe(document.querySelector('main'));
+tg?.onEvent?.('viewportChanged', resize);
+load();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
